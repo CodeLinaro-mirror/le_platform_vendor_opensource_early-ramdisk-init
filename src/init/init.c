@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+* Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 * SPDX-License-Identifier: BSD-3-Clause-Clear
 */
 
@@ -30,10 +30,8 @@
 #define KPI_VALUE_PATH          "/sys/kernel/boot_kpi/kpi_values"
 #define LOG_PATH				LOG_DIR"/early_ramdisk_init.log"
 #define DM_DEVICE				"/dev/mapper/control"
-#define FIRMWARE_MOUNT_DIR			"/lib/firmware/qcom"
 
 #define MSG_LEN					128
-#define NAME_MAX				128
 #define DEFAULT_INIT			"/sbin/init"
 #define DEFAULT_FSTYPE			"ext4"
 #define LINE_MAX				2048
@@ -43,9 +41,6 @@
 #define FS_RW					1
 #define DM_BUF_LEN				1024
 #define DM_MAX_TARGETS			5
-
-//Put right system_* info here can save aroung ~60ms bootkpi
-static const char *rootfs_patterns[] = {"/dev/sd*42", "/dev/sd*8", "/dev/sd*22", "/dev/sd*6", "/dev/sd*4", "/dev/sd*", "/dev/mmcblk*p21", "/dev/mmcblk*"};
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
 
@@ -80,30 +75,10 @@ struct cmd_params {
 
 static struct cmd_params cmd;
 
-struct MountPoint {
-	const char *name;
-	const char *where;
-	const char *type;
-	unsigned long flags;
-	const char *options;
-};
-
-struct MountPoint mount_table[] = {
-#ifdef FIRMWARE_MOUNT
-	// Legacy mount dir is /firmware. In later patches we may remove support
-	// of mounting modem to /firmware from early ramdisk
-	{"PARTLABEL=modem_a", "/firmware", "vfat", 0, ""},
-	{"PARTLABEL=modem_b", "/firmware", "vfat", 0, ""},
-	// New mount dir which conforms with Linux kernel's firmware search paths
-	{"PARTLABEL=modem_a", FIRMWARE_MOUNT_DIR, "vfat", 0, ""},
-	{"PARTLABEL=modem_b", FIRMWARE_MOUNT_DIR, "vfat", 0, ""},
-#endif
-
-#ifdef VENDOR_DSP_MOUNT
-	{"PARTLABEL=dsp_a", "/vendor/dsp", "ext4", 0, "context=system_u:object_r:dsp_file_t:s0"},
-	{"PARTLABEL=dsp_b", "/vendor/dsp", "ext4", 0, "context=system_u:object_r:dsp_file_t:s0"},
-#endif
-};
+char *get_slot_suffix(void)
+{
+	return cmd.slot_suffix;
+}
 
 static void inline write_marker(const char* name)
 {
@@ -186,73 +161,6 @@ char *next_arg(char *args, char **param, char **val)
 
 	/* Chew up trailing spaces. */
 	return skip_spaces(args);
-}
-
-static bool find_the_device(char* devname, char* token)
-{
-	bool ret = false;
-	blkid_probe probe = blkid_new_probe();
-	if (!probe)
-	{
-		log_kmsg("blkid_new_probe failed");
-		goto probe_error;
-	}
-	blkid_probe_enable_superblocks(probe, 0);
-	blkid_probe_enable_partitions(probe, 1);
-	blkid_probe_set_partitions_flags(probe, BLKID_PARTS_ENTRY_DETAILS);
-	int fd = open(devname, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-	{
-		log_kmsg("open device %s failed, errno %d\n", devname, errno);
-		goto out;
-	}
-	blkid_probe_set_device(probe, fd, 0, 0);
-	int rc = blkid_do_safeprobe(probe);
-	if (rc)
-	{
-		log_kmsg("blkid_do_safeprobe failed");
-		goto out;
-	}
-	char* val;
-	if (!strncmp(token, "PARTUUID", strlen("PARTUUID")) &&
-			!blkid_probe_lookup_value (probe, "PART_ENTRY_UUID", &val, NULL) &&
-			!strncmp (val, (token + sizeof ("PARTUUID")), strlen(val)))
-		ret = true;
-	else if (!strncmp(token, "PARTLABEL", strlen("PARTLABEL")) &&
-			!blkid_probe_lookup_value (probe, "PART_ENTRY_NAME", &val, NULL) &&
-			!strncmp (val, (token + sizeof ("PARTLABEL")), strlen(val)))
-		ret = true;
-out:
-        safe_close(fd);
-probe_error:
-	if (probe)
-		blkid_free_probe(probe);
-	return ret;
-}
-
-static char* get_device_name(char* token)
-{
-	char* dev = NULL;
-	if (!strncmp(token, "PARTUUID", strlen("PARTUUID")) ||
-		!strncmp(token, "PARTLABEL", strlen("PARTLABEL"))) {
-		glob_t block_device_list;
-
-		for (size_t  i = 0; i < (sizeof(rootfs_patterns)/sizeof(rootfs_patterns[0])); ++i)
-			glob(rootfs_patterns[i],i ? GLOB_APPEND : 0 , NULL, &block_device_list);
-		for (size_t i = 0; i < block_device_list.gl_pathc; ++i) {
-			if (find_the_device(block_device_list.gl_pathv[i], token)) {
-				dev = strdup(block_device_list.gl_pathv[i]);
-				break;
-			}
-		}
-		globfree(&block_device_list);
-	}
-
-	if(!dev) {
-		//Slow path
-		dev = blkid_get_devname(NULL, token, NULL);
-	}
-	return dev;
 }
 
 /**
@@ -489,13 +397,16 @@ static int rootfs_alias_setup(struct rootfs_params *rootfs)
 	return 0;
 }
 
-
-static int mount_setup(void)
+static int mount_logfs(void)
 {
 	if(mount("tmpfs", LOG_DIR, "tmpfs", MS_NOSUID|MS_NODEV|MS_STRICTATIME,
-				"mode=755"))
+				"mode=755,size=2M"))
 		perror("mount LOG_DIR failed:");
+	return 0;
+}
 
+int mount_setup(void)
+{
 	if(mount("devtmpfs", "/dev", "devtmpfs", MS_SILENT, NULL)) {
 		perror("early-ramdisk-init: mount devtmpfs failed: ");
 		return errno;
@@ -514,103 +425,52 @@ static int mount_setup(void)
 	return 0;
 }
 
-static void mount_unsetup(void)
+void mount_unsetup(void)
 {
 	umount("/proc");
 	umount("/sys");
 	umount("/dev");
 }
 
-static void early_mount(void) {
-	log_kmsg("early_mount called\n");
-	pid_t pid;
-	pid = fork();
-	if(pid < 0)
-		log_kmsg("fork mount process failed\n");
-	else if(pid == 0) {
-		char* device = NULL;
-		char* device_name = "/dev/sde12";
-		int fd = 0;
+#ifdef OFFLINE_CPU
+static void offline_sliver_cpus(void)
+{
+    int fd;
+    const char *cpus[] = {
+        "/sys/devices/system/cpu/cpu4/online",
+        "/sys/devices/system/cpu/cpu5/online",
+        "/sys/devices/system/cpu/cpu6/online",
+        "/sys/devices/system/cpu/cpu7/online",
+    };
 
-		for (int i = 0; i < 100; i++) {
-			fd = access(device_name, F_OK);
-			if (fd < 0) {
-				log_kmsg("access path %s failed, errno %d\n", device_name, errno);
-				usleep(5000);
-			}
-			else
-				break;
-		}
-
-		int mount_start = 0;
-		int retry_time = 0;
-		!strncmp(cmd.slot_suffix, "_a", strlen("_a")) ? (mount_start=0) : (mount_start=1);
-
-		for (int j = mount_start; j < ARRAY_SIZE(mount_table); j = j + 2) {
-			device = get_device_name(mount_table[j].name);
-			log_kmsg("Found the name %s, by device %s\n", mount_table[j].name, device);
-
-retry:
-			if (mount(device, mount_table[j].where, mount_table[j].type, mount_table[j].flags, mount_table[j].options)) {
-				log_kmsg("mount %s failed errno %d\n", mount_table[j].where, errno);
-#ifdef VENDOR_DSP_MOUNT
-				if ((errno == 22) && (retry_time < 100)) {
-					retry_time++;
-					usleep(5000);
-					goto retry;
-				}
-#endif
-			}
-			else
-				log_kmsg("mount %s success\n", mount_table[j].where);
-		}
-		exit(0);
-	}
-	return;
+    for (int i = 0; i < ARRAY_SIZE(cpus); i++) {
+        fd = open(cpus[i], O_WRONLY);
+        if (fd >= 0) {
+            write(fd, "0", 1);
+            close(fd);
+        }
+		log_kmsg("offline cpu %d\n", i+4);
+    }
 }
 
-#ifdef PRELOAD_UNIT
-static void preload_unit(unsigned char* type, char* name) {
-	FILE *f;
-	char buff[1024];
+static void online_sliver_cpus(void)
+{
+    int fd;
+    const char *cpus[] = {
+        "/sys/devices/system/cpu/cpu4/online",
+        "/sys/devices/system/cpu/cpu5/online",
+        "/sys/devices/system/cpu/cpu6/online",
+        "/sys/devices/system/cpu/cpu7/online",
+    };
 
-	if(type == DT_DIR) {
-		struct dirent **conf_list;
-		int conf_num;
-		int i = 0;
-
-		conf_num = scandir(name, &conf_list, NULL, alphasort);
-		if(conf_num < 0) {
-			log_error("preload %s scandir failed!\n", name);
-			free(conf_list);
-			return;
-		}
-
-		for(i = 2; i < conf_num; i++){
-			char name_sub[150]={'\0'};
-			strlcpy(name_sub, name, sizeof(name_sub));
-			if (strlen(name_sub) > 148)
-                            continue;
-			name_sub[strlen(name_sub)] = '/';
-			name_sub[strlen(name_sub)+1] = '\0';
-			strlcpy(name_sub + strlen(name_sub), conf_list[i]->d_name, sizeof(name_sub));
-
-			preload_unit(conf_list[i]->d_type, name_sub);
-		}
-
-	}
-
-	f = fopen(name, "r");
-	if(f == NULL) {
-		log_error("preload %s open failed!\n", name);
-		return;
-	}
-
-	fread(buff, 1, sizeof(buff), f);
-
-	fclose(f);
-
-	return;
+    for (int i = 0; i < ARRAY_SIZE(cpus); i++) {
+        fd = open(cpus[i], O_WRONLY);
+        if (fd >= 0) {
+            write(fd, "1", 1);
+            close(fd);
+        }
+		log_kmsg("online cpu %d\n", i+4);
+    }
 }
 #endif
 
@@ -624,6 +484,7 @@ int main(int argc, char* argv[])
 	int flag = 0;
 	pid_t pid = -1;
 
+	mount_logfs();
 	if(ret = mount_setup())
 		return ret;
 
@@ -642,9 +503,18 @@ int main(int argc, char* argv[])
 	if(ret < 0)
 		return ret;
 
+#ifdef OFFLINE_CPU
+	offline_sliver_cpus();
+#endif
+
 	fast_modules_load(cmd.mode);
 	write_marker("E - early-ramdisk modules done");
 	log_kmsg("load modules done\n");
+	late_tasklet_init();
+
+#ifdef OFFLINE_CPU
+	online_sliver_cpus();
+#endif
 
 	if(cmd.rootfs.root_alias) {
 		ret = rootfs_alias_setup(&cmd.rootfs);
@@ -697,6 +567,7 @@ int main(int argc, char* argv[])
 		return -1;
 	}
 
+	mount_unsetup();
 	if (mount("/realroot", "/", NULL, MS_MOVE, NULL) < 0) {
 		log_kmsg("failed to mount moving %s to /", "/realroot");
 		return -1;
@@ -712,202 +583,18 @@ int main(int argc, char* argv[])
 		return -1;
 	}
 
-#ifdef EARLY_INIT
-	pid = fork();
-	if(pid < 0)
-		log_kmsg("fork modules load process failed\n");
-	else if(pid == 0) {
-		execl("/usr/sbin/early_init", "/usr/sbin/early_init", NULL);
-		return 0;
-	}
-#endif
+	if(ret = mount_setup())
+		log_kmsg("Realroot tmpfs setup failed: %d\n", ret);
 
-#ifdef LIB_UNIFICATION
-	pid = fork();
-	if(pid < 0) {
-		log_kmsg("error: fork process for lib unification fail\n");
-		if(mount("sysfs", "/sys", "sysfs", MS_SILENT, NULL)) {
-			log_kmsg("mount sysfs failed: %d\n", errno);
-		}
-		ret = mount("overlay", "/etc", "overlay", MS_NOATIME, "lowerdir=/etc:/uni/lemans/etc");
-		if(ret == -1) {
-			log_kmsg("mount lowerdir=/etc:/uni/lemans/etc error: %d\n", errno);
-		}
-		if(umount("/sys")) {
-			log_kmsg("umount sysfs failed: %d\n", errno);
-		}
-	}
-	else if(pid == 0) {
-		FILE *fp;
-		char buf[128];
-		char lower_dir[128];
-		const char *socid_name;
-		int soc_id;
-		char* socid_path = "/sys/devices/soc0/soc_id";
-		if(mount("sysfs", "/sys", "sysfs", MS_SILENT, NULL)) {
-			log_kmsg("mount sysfs failed: %d\n", errno);
-		}
-		fp = fopen(socid_path, "r");
-		if(fp == NULL) {
-			log_kmsg("error: can't open %s\n", socid_path);
-			soc_id = -1;
-		}
-		else {
-			if(fgets(buf, sizeof(buf), fp) != NULL) {
-				soc_id = atoi(buf);
-				log_kmsg("socid is %d\n", soc_id);
-			}
-			else {
-				log_kmsg("error: fgets() return NULL\n");
-				soc_id = -2;
-			}
-			fclose(fp);
-		}
-		switch (soc_id) {
-			case 532:
-			case 533:
-			case 534:
-			case 535:
-				socid_name = "lemans";
-				break;
-			case 606:
-			case 695:
-				socid_name = "monaco";
-				break;
-			default:
-				socid_name = NULL;
-				break;
-		}
-		if(socid_name == NULL) {
-			log_kmsg("socid error: no matching socid %d\n", soc_id);
-			ret = mount("overlay", "/etc", "overlay", MS_NOATIME, "lowerdir=/etc:/uni/lemans/etc");
-			if(ret == -1) {
-				log_kmsg("mount lowerdir=/etc:/uni/lemans/etc error: %d\n", errno);
-			}
-		}
-		else {
-			snprintf(lower_dir, sizeof(lower_dir), "lowerdir=/usr/lib:/uni/%s/usr/lib", socid_name);
-			ret = mount("overlay", "/usr/lib", "overlay", MS_NOATIME, lower_dir);
-			if(ret == -1) {
-				log_kmsg("mount %s error: %d\n", lower_dir, errno);
-			}
-			snprintf(lower_dir, sizeof(lower_dir), "lowerdir=/etc:/uni/%s/etc", socid_name);
-			ret = mount("overlay", "/etc", "overlay", MS_NOATIME, lower_dir);
-			if(ret == -1) {
-				log_kmsg("mount %s error: %d\n", lower_dir, errno);
-			}
-			log_kmsg("mount overlayfs %s done\n", socid_name);
-		}
-		if(umount("/sys")) {
-			log_kmsg("umount sysfs failed: %d\n", errno);
-		}
-	}
-#endif
-
-#ifdef VFIO_BIND_DEVICE
-	pid = fork();
-	if(pid < 0)
-		log_kmsg("fork process for vfio bind device fail\n");
-	else if(pid == 0) {
-		char* vfio_name = "/sys/module/vfio";
-		int fd = 0;
-		for (int i = 0; i < 100; ++i) {
-			fd = access(vfio_name, F_OK);
-			if (fd < 0) {
-				usleep(5000);
-			}
-			else
-				break;
-		}
-
-		if (fd < 0) {
-			log_kmsg("access path %s failed, errno %d\n", vfio_name, errno);
-			exit(EXIT_FAILURE);
-		}
-
-		log_kmsg("run vfio-device-bind.sh start\n");
-		if (execl("/bin/sh", "sh", "/usr/bin/vfio-device-bind.sh", NULL) < 0)
-			log_kmsg("run vfio-device-bind.sh fail\n");
-
-		return 0;
-	}
-#endif
-
-#ifdef MM_VFIO_BIND_DEVICE
-	pid = fork();
-	if(pid < 0)
-		log_kmsg("fork process for mm vfio bind device fail\n");
-	else if(pid == 0) {
-		char* vfio_mm_name = "/sys/module/vfio";
-		int fd_mm = 0;
-		for (int i = 0; i < 100; ++i) {
-			fd_mm = access(vfio_mm_name, F_OK);
-			if (fd_mm < 0) {
-				log_kmsg("access path %s failed, errno %d\n", vfio_mm_name, errno);
-				usleep(5000);
-			}
-			else
-				break;
-		}
-		log_kmsg("run mm-vfio-device-bind.sh start\n");
-		if (execl("/bin/sh", "sh", "/usr/bin/mm-vfio-device-bind.sh", NULL) < 0)
-			log_kmsg("run mm-vfio-device-bind.sh fail\n");
-
-		return 0;
-	}
-#endif
-
-#ifdef PRELOAD_UNIT
-	pid = fork();
-	if(pid < 0)
-		log_kmsg("fork preload process failed\n");
-	else if(pid == 0) {
-		log_kmsg("created preload process\n");
-		struct dirent **conf_list;
-		int conf_num;
-		int ret = 0;
-		int j = 0;
-
-		char *load_path[] = {"/lib/systemd/system/", "/etc/systemd/system/"};
-
-		for (size_t  n = 0; n < (sizeof(load_path)/sizeof(load_path[0])); ++n) {
-			log_kmsg("preload units in %s\n", load_path[n]);
-			conf_num = scandir(load_path[n], &conf_list, NULL, alphasort);
-			if(conf_num < 0) {
-				log_error("%s preload scandir failed!\n", load_path[n]);
-				free(conf_list);
-				continue;
-			}
-
-			ret = chdir(load_path[n]);
-			if(ret) {
-				log_error("%s preload chdir failed!\n", load_path[n]);
-				free(conf_list);
-				continue;
-			}
-
-			for(j = 2; j < conf_num; j++){
-				preload_unit(conf_list[j]->d_type, conf_list[j]->d_name);
-			}
-		}
-
-		log_kmsg("finish preload files");
-
-		return 0;
-	}
-#endif
+	late_tasklet_load(cmd.mode);
 
 	log_close();
-	mount_unsetup();
-
-#if defined(VENDOR_DSP_MOUNT) || defined(FIRMWARE_MOUNT)
-	early_mount();
-#endif
 
 	if(execl(cmd.rootfs.init, cmd.rootfs.init, NULL)) {
 		return errno;
 	}
 
+	mount_unsetup();
 	return 0;
 }
 
@@ -1003,7 +690,7 @@ create_fail:
 	free(dm_buffer);
 	return ret;
 }
-TASKLET_DEFINE_CALL("dm_create_tasklet", dm_create_roots);
+TASKLET_EARLY_CALL("dm_create_tasklet", dm_create_roots);
 
 int rootfs_wait_func(void *data)
 {
@@ -1028,4 +715,4 @@ int rootfs_wait_func(void *data)
 	return 0;
 }
 
-TASKLET_DEFINE_CALL("wait_rootfs_tasklet", rootfs_wait_func);
+TASKLET_EARLY_CALL("wait_rootfs_tasklet", rootfs_wait_func);
