@@ -323,7 +323,7 @@ static void wait_disk_io_ready(const char *device)
  * retry waits for the parent disk to become I/O-ready instead of sleeping
  * blindly. retry_time is local so it resets per entry.
  */
-static void mount_one(const struct MountPoint *mp, const char *device,
+static int mount_one(const struct MountPoint *mp, const char *device,
 		      bool wait_disk_ready)
 {
 	int retry_time = 0;
@@ -345,10 +345,11 @@ static void mount_one(const struct MountPoint *mp, const char *device,
 			usleep(5000);
 			continue;
 		}
-		return;
+		return -1;
 	}
 
 	log_kmsg("mount %s success\n", mp->where);
+	return 0;
 }
 
 static int early_mount_func(void *data)
@@ -397,6 +398,8 @@ static int early_mount_fast_func(void *data)
 	int mount_start = 0;
 	char *slot_suffix;
 	char *device = NULL;
+	const char *prev_name = NULL;
+	const char *prev_where = NULL;
 
 	log_kmsg("early_mount: tasklet started\n");
 
@@ -438,6 +441,28 @@ static int early_mount_fast_func(void *data)
 
 	for (int j = mount_start; j < ARRAY_SIZE(mount_table); j = j + 2) {
 		/*
+		 * mount_table entries can share the same source partition
+		 * (e.g. legacy /firmware and the new FIRMWARE_MOUNT_DIR both
+		 * point at PARTLABEL=modem_a and the same device /dev/sdexx).
+		 * Perform full mount for the 1st path and bind mount for
+		 * the other paths to save disk I/Os.
+		 */
+		if ((prev_name != NULL) && (strcmp(mount_table[j].name, prev_name) == 0)) {
+			struct MountPoint bind_mp = {0};
+			bind_mp.name = mount_table[j].name;
+			bind_mp.where = mount_table[j].where;
+			bind_mp.type = NULL;
+			bind_mp.flags = MS_BIND | MS_REC;
+			bind_mp.options = NULL;
+
+			log_kmsg("early_mount: %s already mounted at %s, "
+				 "bind mount to %s\n",
+				 prev_name, prev_where, bind_mp.where);
+			mount_one(&bind_mp, prev_where, false);
+			continue;
+		}
+
+		/*
 		 * sysfs fast-path: PARTNAME lookup, no UFS reads.
 		 * Only fall back to blkid if sysfs misses (should not happen
 		 * after the wait above confirmed the first partition exists,
@@ -464,7 +489,11 @@ static int early_mount_fast_func(void *data)
 			continue;
 		}
 
-		mount_one(&mount_table[j], device, true);
+		if (0 == mount_one(&mount_table[j], device, true)) {
+			prev_name = mount_table[j].name;
+			prev_where = mount_table[j].where;
+		}
+
 		free(device);
 		device = NULL;
 	}
