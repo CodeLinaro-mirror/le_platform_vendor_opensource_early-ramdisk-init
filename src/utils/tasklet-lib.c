@@ -317,32 +317,34 @@ static void wait_disk_io_ready(const char *device)
 
 /*
  * mount_one - mount a single mount_table entry using the already-resolved
- * @device node. On EINVAL (errno 22) it retries up to 100 times when
- * VENDOR_DSP_MOUNT is set; if @wait_disk_ready, the first retry waits for the
- * parent disk to become I/O-ready instead of sleeping blindly. retry_time is
- * local so it resets per entry.
+ * @device node. On EINVAL, or ENOENT when the @device node is not yet
+ * created by devtmpfs, it retries up to 100 times; ENOENT caused by a
+ * missing mount point is not retried. If @wait_disk_ready, the first EINVAL
+ * retry waits for the parent disk to become I/O-ready instead of sleeping
+ * blindly. retry_time is local so it resets per entry.
  */
 static void mount_one(const struct MountPoint *mp, const char *device,
 		      bool wait_disk_ready)
 {
-#ifdef VENDOR_DSP_MOUNT
 	int retry_time = 0;
-#else
-	/* retry_time/wait_disk_ready are only used in the DSP retry path */
-	(void)wait_disk_ready;
-#endif
+	bool disk_ready_waited = false;
 
 	while (mount(device, mp->where, mp->type, mp->flags, mp->options)) {
-		log_kmsg("mount %s failed errno %d\n", mp->where, errno);
-#ifdef VENDOR_DSP_MOUNT
-		if ((errno == 22) && (retry_time < 100)) {
-			if (wait_disk_ready && retry_time == 0)
+		int err = errno;
+
+		log_kmsg("mount %s failed errno %d\n", mp->where, err);
+		if (retry_time < 100 &&
+		    (err == EINVAL ||
+		     (err == ENOENT && access(device, F_OK) < 0))) {
+			if (err == EINVAL && wait_disk_ready &&
+			    !disk_ready_waited) {
 				wait_disk_io_ready(device);
+				disk_ready_waited = true;
+			}
 			retry_time++;
 			usleep(5000);
 			continue;
 		}
-#endif
 		return;
 	}
 
